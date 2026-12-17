@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import re
 import shutil
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 
-from .config import append_log, downloads_dir, save_state
+from .config import append_log, atomic_write, save_state
 from .constants import MANAGED_FOLDER_NAME
 from .detection import validate_ix_folder
 from .github_client import ReleaseError, download_asset, fetch_latest_release, file_sha256
@@ -13,123 +16,148 @@ from .permissions import clear_readonly_for_launcher_path
 from .progress import ProgressEvent, WeightedProgress
 
 
+def _is_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        return bool(path.lstat().st_file_attributes & 0x400)
+    except AttributeError:
+        return False
+    except FileNotFoundError:
+        return False
+
+
+def _validate_release(release: GitHubRelease) -> None:
+    if not release.tag_name or not release.tag_name.strip() or not release.assets:
+        raise ReleaseError("Release is missing a tag or PAK assets.")
+    seen = set()
+    for asset in release.assets:
+        name = asset.name
+        if (not name or name in (".", "..") or "/" in name or "\\" in name
+                or Path(name).name != name or ":" in name or not name.lower().endswith(".pak")
+                or name.casefold() in seen or not re.fullmatch(r"[a-fA-F0-9]{64}", asset.sha256)):
+            raise ReleaseError(f"Invalid or duplicate release asset: {name!r}")
+        seen.add(name.casefold())
+
+
+def _activate(install: InstallInfo, state: LauncherState, updated: LauncherState) -> None:
+    switch = install.localization_path
+    if _is_reparse(switch):
+        raise ValueError("Refusing to edit a linked localization file.")
+    original = switch.read_bytes() if switch.is_file() else None
+    message = ensure_localization_enabled(switch)
+    try:
+        append_log(message)
+        save_state(updated)
+    except Exception:
+        if original is None:
+            switch.unlink(missing_ok=True)
+        elif switch.read_bytes() != original:
+            atomic_write(switch, original)
+        raise
+    state.installed_release = updated.installed_release
+    state.installed_files = updated.installed_files
+    state.static_asset_pack = {}
+
+
 def setup_or_update(
     install: InstallInfo,
     state: LauncherState,
     progress: callable | None = None,
     cancel_check: callable | None = None,
+    *,
+    release: GitHubRelease | None = None,
 ) -> LauncherState:
-    staging: Path | None = None
-    try:
-        reporter = WeightedProgress(progress, cancel_check)
-        _progress(progress, "Checking latest uncensor release...", 0.02)
-        reporter.check_cancelled()
-        release = fetch_latest_release()
+    reporter = WeightedProgress(progress, cancel_check)
+    _progress(progress, "Checking latest uncensor release...", 0.02)
+    reporter.check_cancelled()
+    release = release if release is not None else fetch_latest_release()
+    _validate_release(release)
+    if not install.paks_root.is_dir():
+        raise FileNotFoundError(f"Paks folder does not exist: {install.paks_root}")
+    if _is_reparse(install.paks_root) or _is_reparse(install.ix_folder):
+        raise ValueError("Refusing to replace a reparse point.")
+    validate_ix_folder(install.paks_root, install.ix_folder)
+    if install.ix_folder.exists() and not install.ix_folder.is_dir():
+        raise ValueError("Managed path is not a folder.")
 
-        if not install.paks_root.exists():
-            raise FileNotFoundError(f"Paks folder does not exist: {install.paks_root}")
-        validate_ix_folder(install.paks_root, install.ix_folder)
-        clear_readonly_for_launcher_path(install.paks_root, paks_root=install.paks_root)
-        install.ix_folder.mkdir(parents=True, exist_ok=True)
-        reporter.check_cancelled()
-
-        assets_to_download, current_core_hashes = core_assets_needing_download(install.ix_folder, release)
-
-        total_steps = 5 + len(assets_to_download)
-        step = 0
-
-        reporter.step("Prepare", "Preparing Snowbreak folders...", step, total_steps)
-        step += 1
-
-        reporter.step("Switch", "Enabling localization switch...", step, total_steps)
-        append_log(ensure_localization_enabled(install.localization_path))
-        step += 1
-
-        if assets_to_download:
-            download_names = ", ".join(asset.name for asset in assets_to_download)
-            reporter.step("Download", f"Preparing changed uncensor files: {download_names}", step, total_steps)
-            staging = _fresh_staging_dir(release.tag_name)
-        else:
-            reporter.step("Download", "Uncensor files are already current.", step, total_steps)
-            append_log("Uncensor files already current; skipping GitHub downloads.")
-        step += 1
-
-        for asset in assets_to_download:
-            if staging is None:
-                raise RuntimeError("Download staging folder was not prepared.")
-            reporter.step("Download", f"Downloading {asset.name}...", step, total_steps, current_file=asset.name)
-            download_asset(
-                asset,
-                staging / asset.name,
-                progress=_download_progress(reporter, step, total_steps),
-                cancel_check=cancel_check,
-            )
-            step += 1
-
-        current_asset_names = {asset.name for asset in release.assets}
-        reporter.step("Install", "Cleaning old uncensor files...", step, total_steps)
-        clean_managed_folder(install.ix_folder, preserve_names=current_asset_names)
-        step += 1
-
-        reporter.step("Install", "Installing changed uncensor files...", step, total_steps)
-        installed_files: dict[str, str] = dict(current_core_hashes)
-        downloaded_names = {asset.name for asset in assets_to_download}
-        for asset in assets_to_download:
-            reporter.check_cancelled()
-            if staging is None:
-                raise RuntimeError("Download staging folder was not prepared.")
-            source = staging / asset.name
-            target = install.ix_folder / asset.name
-            if target.exists():
-                clear_readonly_for_launcher_path(target, ix_folder=install.ix_folder)
-            shutil.copy2(source, target)
-            actual_hash = file_sha256(target).lower()
-            if actual_hash != asset.sha256.lower():
-                raise ReleaseError(f"SHA-256 mismatch after installing {asset.name}.")
-            installed_files[asset.name] = actual_hash
-            append_log(f"Installed {asset.name}")
-
-        for asset in release.assets:
-            if asset.name in downloaded_names:
-                continue
-            target = install.ix_folder / asset.name
-            if asset.name not in installed_files:
-                actual_hash = file_sha256(target).lower()
-                if actual_hash != asset.sha256.lower():
-                    raise ReleaseError(f"SHA-256 mismatch for existing uncensor file: {asset.name}")
-                installed_files[asset.name] = actual_hash
-            append_log(f"Kept current uncensor file: {asset.name}")
-        step += 1
-
-        state.installed_release = release.tag_name
-        state.installed_files = installed_files
-        state.static_asset_pack = {}
-        save_state(state)
-        reporter.step("Done", f"Installed {release.tag_name}.", total_steps, total_steps)
+    for asset in release.assets:
+        if _is_reparse(install.ix_folder / asset.name):
+            raise ValueError(f"Refusing reparse asset: {asset.name}")
+    downloads, current = core_assets_needing_download(install.ix_folder, release)
+    names = {asset.name for asset in release.assets}
+    obsolete = obsolete_managed_items(install.ix_folder, names)
+    updated = replace(state, installed_release=release.tag_name,
+                      installed_files={asset.name: asset.sha256.lower() for asset in release.assets},
+                      static_asset_pack={})
+    reporter.check_cancelled()
+    if not downloads and not obsolete and install.ix_folder.is_dir():
+        _activate(install, state, updated)
         return state
+
+    backup_root = install.game_root.parent / "SBUL-Backups"
+    if _is_reparse(backup_root):
+        raise ValueError("Backup folder must not be a reparse point.")
+    backup_root.mkdir(parents=True, exist_ok=True)
+    if backup_root.stat().st_dev != install.paks_root.stat().st_dev:
+        raise ValueError("Backup and game folders must be on the same volume.")
+    work = Path(tempfile.mkdtemp(prefix="sbul-", dir=backup_root))
+    staged = work / "new"
+    staged.mkdir()
+    backup = work / "previous"
+    moved_old = False
+    installed_new = False
+    retain_work = False
+    try:
+        total = len(release.assets) + 1
+        for index, asset in enumerate(release.assets):
+            reporter.step("Download", f"Preparing {asset.name}...", index, total, current_file=asset.name)
+            target = staged / asset.name
+            if asset.name in current:
+                source = install.ix_folder / asset.name
+                if _is_reparse(source):
+                    raise ValueError(f"Refusing reparse asset: {asset.name}")
+                shutil.copy2(source, target)
+            else:
+                download_asset(asset, target, progress=_download_progress(reporter, index, total),
+                               cancel_check=cancel_check)
+            if not _file_matches_hash(target, asset.sha256):
+                raise ReleaseError(f"SHA-256 mismatch for staged asset: {asset.name}")
+        reporter.step("Install", "Installing verified files...", len(release.assets), total)
+        clear_readonly_for_launcher_path(install.paks_root, paks_root=install.paks_root)
+        # No cancellation checks or progress callbacks during commit and rollback.
+        if _is_reparse(install.ix_folder):
+            raise ValueError("Refusing to replace a reparse point.")
+        if install.ix_folder.exists():
+            append_log(f"Previous files backup path: {backup}")
+            install.ix_folder.rename(backup)
+            moved_old = True
+        staged.rename(install.ix_folder)
+        installed_new = True
+        _activate(install, state, updated)
+        if moved_old:
+            # Never recursively clean a backup. Only remove an empty directory.
+            retain_work = True
+            try:
+                backup.rmdir()
+            except OSError:
+                pass
+            else:
+                retain_work = False
+        return state
+    except BaseException:
+        try:
+            if installed_new:
+                install.ix_folder.rename(staged)
+            if moved_old:
+                backup.rename(install.ix_folder)
+        except OSError as exc:
+            retain_work = True
+            raise RuntimeError(f"Rollback failed; recovery files remain in {work}") from exc
+        raise
     finally:
-        _cleanup_path(staging)
-
-
-def clean_managed_folder(ix_folder: Path, preserve_names: set[str] | None = None) -> list[Path]:
-    _validate_managed_folder_name(ix_folder)
-    removed: list[Path] = []
-    ix_folder.mkdir(parents=True, exist_ok=True)
-    preserved: set[str] = set()
-    if preserve_names:
-        preserved.update(name.lower() for name in preserve_names)
-
-    for item in ix_folder.iterdir():
-        if item.is_file() and item.name.lower() in preserved:
-            continue
-        removed.append(item)
-        clear_readonly_for_launcher_path(item, ix_folder=ix_folder)
-        if item.is_dir() and not item.is_symlink():
-            shutil.rmtree(item)
-        else:
-            item.unlink(missing_ok=True)
-        append_log(f"Removed from ~ix: {item.name}")
-    return removed
+        if not retain_work:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def mod_folder_warnings(paks_root: Path) -> list[str]:
@@ -163,31 +191,23 @@ def obsolete_managed_items(ix_folder: Path, current_release_names: set[str]) -> 
     return sorted(obsolete, key=lambda path: path.name.lower())
 
 
-def uninstall_github_files(install: InstallInfo, state: LauncherState) -> int:
-    validate_ix_folder(install.paks_root, install.ix_folder)
-    removed = 0
-    for filename in list(state.installed_files):
-        target = install.ix_folder / filename
-        if target.exists() and target.is_file():
-            clear_readonly_for_launcher_path(target, ix_folder=install.ix_folder)
-            target.unlink()
-            removed += 1
-            append_log(f"Uninstalled {filename}")
-    state.installed_release = None
-    state.installed_files = {}
-    save_state(state)
-    return removed
-
-
 def uninstall_all_managed_files(install: InstallInfo, state: LauncherState) -> int:
     validate_ix_folder(install.paks_root, install.ix_folder)
+    if _is_reparse(install.paks_root) or _is_reparse(install.ix_folder):
+        raise ValueError("Refusing to uninstall through a reparse point.")
     removed = 0
     install.ix_folder.mkdir(parents=True, exist_ok=True)
     for item in install.ix_folder.iterdir():
-        clear_readonly_for_launcher_path(item, ix_folder=install.ix_folder)
-        if item.is_dir() and not item.is_symlink():
+        if _is_reparse(item):
+            if item.is_dir() and not item.is_symlink():
+                item.rmdir()
+            else:
+                item.unlink()
+        elif item.is_dir():
+            clear_readonly_for_launcher_path(item, ix_folder=install.ix_folder)
             shutil.rmtree(item)
         else:
+            clear_readonly_for_launcher_path(item, ix_folder=install.ix_folder)
             item.unlink(missing_ok=True)
         removed += 1
         append_log(f"Uninstalled from ~ix: {item.name}")
@@ -204,9 +224,37 @@ def uncensor_file_status(ix_folder: Path, state: LauncherState) -> tuple[bool, l
     present = [
         name
         for name, expected_hash in sorted(state.installed_files.items())
-        if _file_matches_hash(ix_folder / name, str(expected_hash))
+        if Path(name).name == name and ":" not in name and name.lower().endswith(".pak")
+        and _file_matches_hash(ix_folder / name, str(expected_hash))
     ]
     return len(present) == len(state.installed_files), present
+
+
+def reconcile_install(install: InstallInfo, state: LauncherState, release: GitHubRelease | None) -> bool:
+    """Recognize manual installs and compare saved and published manifests in one pass."""
+    validate_ix_folder(install.paks_root, install.ix_folder)
+    if not release or not release.assets:
+        return uncensor_file_status(install.ix_folder, state)[0]
+
+    published = {asset.name: asset.sha256 for asset in release.assets}
+    actual = {}
+    for name in published.keys() | state.installed_files.keys():
+        if Path(name).name != name or ":" in name or not name.lower().endswith(".pak"):
+            continue
+        path = install.ix_folder / name
+        if path.is_file() and not _is_reparse(path):
+            try:
+                actual[name] = file_sha256(path)
+            except OSError:
+                continue
+    if all(actual.get(name) == digest for name, digest in published.items()):
+        state.installed_release = release.tag_name
+        state.installed_files = published
+        state.static_asset_pack = {}
+        return True
+    return bool(state.installed_release and state.installed_files) and all(
+        name in actual and actual[name] == digest for name, digest in state.installed_files.items()
+    )
 
 
 def core_assets_needing_download(ix_folder: Path, release: GitHubRelease) -> tuple[list[GitHubAsset], dict[str, str]]:
@@ -224,27 +272,6 @@ def core_assets_needing_download(ix_folder: Path, release: GitHubRelease) -> tup
                 continue
         downloads.append(asset)
     return downloads, current_hashes
-
-
-def _fresh_staging_dir(tag_name: str) -> Path:
-    safe_tag = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in tag_name)
-    staging = downloads_dir() / safe_tag
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True, exist_ok=True)
-    return staging
-
-
-def _cleanup_path(path: Path | None) -> None:
-    if path is None:
-        return
-    try:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
-    except OSError:
-        append_log(f"Could not clean temporary file: {path}")
 
 
 def _download_progress(reporter: WeightedProgress, step: int, total_steps: int) -> callable:
@@ -268,11 +295,6 @@ def _progress(progress: callable | None, message: str, fraction: float = 0.0) ->
     append_log(message)
     if progress:
         progress(ProgressEvent(phase="Check", message=message, fraction=fraction))
-
-
-def _validate_managed_folder_name(ix_folder: Path) -> None:
-    if ix_folder.name.lower() != MANAGED_FOLDER_NAME.lower() or ix_folder.parent.name.lower() != "paks":
-        raise ValueError(f"Refusing to clean unexpected folder: {ix_folder}")
 
 
 def _file_matches_hash(path: Path, expected_hash: str) -> bool:

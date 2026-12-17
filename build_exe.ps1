@@ -16,7 +16,8 @@ $pyinstallerArgs = @(
     "--onefile",
     "--windowed",
     "--icon", "$PSScriptRoot\assets\images\app-icon.ico",
-    "--add-data", "$PSScriptRoot\assets;assets",
+    "--add-data", "$PSScriptRoot\assets\images\background.png;assets/images",
+    "--add-data", "$PSScriptRoot\assets\images\app-icon.ico;assets/images",
     "--hidden-import", "snowbreak_launcher.app",
     "--exclude-module", "PySide6.Qt3DAnimation",
     "--exclude-module", "PySide6.Qt3DCore",
@@ -76,6 +77,7 @@ else {
 }
 
 & $python @pyinstallerArgs
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE." }
 
 Write-Host ""
 Write-Host "Build complete: dist\SnowbreakUncensorLauncher.exe"

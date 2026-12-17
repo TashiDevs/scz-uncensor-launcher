@@ -7,329 +7,132 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tests.context  # noqa: F401
-from snowbreak_launcher.installer import (
-    clean_managed_folder,
-    mod_folder_warnings,
-    obsolete_managed_items,
-    setup_or_update,
-    uncensor_file_status,
-)
+from snowbreak_launcher.installer import setup_or_update, mod_folder_warnings, uncensor_file_status
 from snowbreak_launcher.models import GitHubAsset, GitHubRelease, InstallInfo, LauncherState
+from snowbreak_launcher.progress import OperationCancelled
+from snowbreak_launcher.github_client import ReleaseError
 
 
-LEGACY_STATIC_ASSET_NAMES = {
-    "character-anti-censorship_99_P.pak",
-    "illustration-anti-censorship_99_P.pak",
-}
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
 
 
 class InstallerTests(unittest.TestCase):
-    def _sha(self, text: str) -> str:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        game = self.root / "game"
+        paks = game / "Game" / "Content" / "Paks"
+        paks.mkdir(parents=True)
+        self.install = InstallInfo("Steam", game, paks, paks / "~ix", game / "localization.txt")
+        self.install.localization_path.write_text("localization = 1\n")
+        self.install.ix_folder.mkdir()
+        (self.install.ix_folder / "one.pak").write_bytes(b"old")
+        self.state = LauncherState(installed_release="old", installed_files={"one.pak": digest(b"old")})
+        self.release = GitHubRelease("new", "", (GitHubAsset("one.pak", 3, digest(b"new"), "url"),))
+        self.save = patch("snowbreak_launcher.installer.save_state").start()
+        self.addCleanup(patch.stopall)
 
-    def _install(self, root: Path) -> InstallInfo:
-        return InstallInfo(
-            install_type="Standalone",
-            game_root=root,
-            paks_root=root / "Game" / "Content" / "Paks",
-            ix_folder=root / "Game" / "Content" / "Paks" / "~ix",
-            localization_path=root / "Game" / "cbjq" / "localization.txt",
-        )
+    def download(self, asset, target, **kwargs):
+        target.write_bytes(b"new")
 
-    def test_clean_managed_folder_removes_old_static_assets_when_not_in_release(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            ix = Path(temp) / "Game" / "Content" / "Paks" / "~ix"
-            ix.mkdir(parents=True)
-            for name in LEGACY_STATIC_ASSET_NAMES:
-                (ix / name).write_text("remove", encoding="utf-8")
-            (ix / "current-core.pak").write_text("keep", encoding="utf-8")
-            nested = ix / "nested"
-            nested.mkdir()
-            (nested / "file.txt").write_text("remove", encoding="utf-8")
+    def run_setup(self, release=None, **kwargs):
+        with patch("snowbreak_launcher.installer.download_asset", side_effect=self.download):
+            return setup_or_update(self.install, self.state, release=release or self.release, **kwargs)
 
-            removed = clean_managed_folder(ix, preserve_names={"current-core.pak"})
+    def test_update_retains_full_old_folder_in_backup(self):
+        nested = self.install.ix_folder / "nested"
+        nested.mkdir()
+        (nested / "untracked").write_bytes(b"data")
+        self.run_setup()
+        self.assertEqual((self.install.ix_folder / "one.pak").read_bytes(), b"new")
+        backup, = (self.root / "SBUL-Backups").glob("*/previous")
+        self.assertEqual((backup / "nested" / "untracked").read_bytes(), b"data")
+        self.assertEqual((backup / "one.pak").read_bytes(), b"old")
+        self.assertEqual(self.state.installed_release, "new")
 
-            self.assertEqual({path.name for path in removed}, {*LEGACY_STATIC_ASSET_NAMES, "nested"})
-            for name in LEGACY_STATIC_ASSET_NAMES:
-                self.assertFalse((ix / name).exists())
-            self.assertTrue((ix / "current-core.pak").exists())
-            self.assertFalse(nested.exists())
+    def test_cleanup_only_has_no_download(self):
+        (self.install.ix_folder / "one.pak").write_bytes(b"new")
+        (self.install.ix_folder / "obsolete").mkdir()
+        with patch("snowbreak_launcher.installer.download_asset") as download:
+            setup_or_update(self.install, self.state, release=self.release)
+        download.assert_not_called()
+        self.assertFalse((self.install.ix_folder / "obsolete").exists())
+        self.assertTrue(list((self.root / "SBUL-Backups").glob("*/previous/obsolete")))
 
-    def test_clean_managed_folder_clears_readonly_before_delete(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            ix = Path(temp) / "Game" / "Content" / "Paks" / "~ix"
-            ix.mkdir(parents=True)
-            target = ix / "old-core.pak"
-            target.write_text("remove", encoding="utf-8")
+    def test_noop_makes_no_backup(self):
+        (self.install.ix_folder / "one.pak").write_bytes(b"new")
+        with patch("snowbreak_launcher.installer.download_asset") as download:
+            setup_or_update(self.install, self.state, release=self.release)
+        download.assert_not_called()
+        self.assertFalse((self.root / "SBUL-Backups").exists())
 
-            with patch("snowbreak_launcher.installer.clear_readonly_for_launcher_path") as clear_readonly:
-                clean_managed_folder(ix, preserve_names={"current-core.pak"})
+    def test_bad_release_does_not_touch_files(self):
+        for release in (GitHubRelease("", "", self.release.assets), GitHubRelease("tag", "", ()),
+                        GitHubRelease("tag", "", (GitHubAsset("../bad.pak", 0, digest(b"a"), ""),)),
+                        GitHubRelease("tag", "", (self.release.assets[0], self.release.assets[0]))):
+            with self.subTest(release=release), self.assertRaises(ReleaseError):
+                self.run_setup(release)
+        self.assertEqual((self.install.ix_folder / "one.pak").read_bytes(), b"old")
 
-            clear_readonly.assert_called_once_with(target, ix_folder=ix)
+    def test_bad_download_and_cancel_do_not_change_live(self):
+        with patch("snowbreak_launcher.installer.download_asset", side_effect=lambda a, p, **kw: p.write_bytes(b"bad")):
+            with self.assertRaises(ReleaseError):
+                setup_or_update(self.install, self.state, release=self.release)
+        with self.assertRaises(OperationCancelled):
+            self.run_setup(cancel_check=lambda: True)
+        self.assertEqual((self.install.ix_folder / "one.pak").read_bytes(), b"old")
+        self.assertEqual(self.state.installed_release, "old")
 
-    def test_setup_update_clears_paks_root_before_creating_ix_folder(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            release = GitHubRelease("AntiAmend-new", "https://example.invalid", assets=())
+    def test_save_failure_rolls_back_folder_and_state(self):
+        self.install.localization_path.write_bytes(b"localization = 0\r\n")
+        self.save.side_effect = OSError("save failed")
+        with self.assertRaises(OSError):
+            self.run_setup()
+        self.assertEqual((self.install.ix_folder / "one.pak").read_bytes(), b"old")
+        self.assertEqual(self.state.installed_release, "old")
+        self.assertEqual(self.state.installed_files, {"one.pak": digest(b"old")})
+        self.assertEqual(self.install.localization_path.read_bytes(), b"localization = 0\r\n")
 
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer.clear_readonly_for_launcher_path") as clear_readonly,
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                setup_or_update(install, LauncherState())
+    def test_unchanged_and_changed_assets_and_legacy_state(self):
+        (self.install.ix_folder / "keep.pak").write_bytes(b"keep")
+        release = GitHubRelease("new", "", (GitHubAsset("keep.pak", 4, digest(b"keep"), "url"),
+                                            self.release.assets[0]))
+        self.state = LauncherState(static_asset_pack={"legacy": True})
+        with patch("snowbreak_launcher.installer.download_asset", side_effect=self.download) as download:
+            setup_or_update(self.install, self.state, release=release)
+        self.assertEqual(download.call_count, 1)
+        self.assertEqual(download.call_args.args[0].name, "one.pak")
+        self.assertEqual((self.install.ix_folder / "keep.pak").read_bytes(), b"keep")
+        self.assertEqual(self.state.static_asset_pack, {})
+        self.assertTrue(list((self.root / "SBUL-Backups").glob("*/previous/one.pak")))
 
-            clear_readonly.assert_any_call(install.paks_root, paks_root=install.paks_root)
-            self.assertTrue(install.ix_folder.exists())
+    def test_interrupted_download_leaves_live_and_localization_unchanged(self):
+        self.install.localization_path.write_text("localization = 0\n")
+        def interrupted(asset, target, **kwargs):
+            target.with_suffix(".pak.download").write_bytes(b"partial")
+            raise OperationCancelled("cancelled")
+        with patch("snowbreak_launcher.installer.download_asset", side_effect=interrupted):
+            with self.assertRaises(OperationCancelled):
+                setup_or_update(self.install, self.state, release=self.release)
+        self.assertEqual(self.install.localization_path.read_text(), "localization = 0\n")
+        self.assertEqual((self.install.ix_folder / "one.pak").read_bytes(), b"old")
+        self.assertEqual(self.state.installed_release, "old")
 
-    def test_obsolete_managed_items_reports_old_static_assets(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            ix = Path(temp) / "Game" / "Content" / "Paks" / "~ix"
-            ix.mkdir(parents=True)
-            for name in LEGACY_STATIC_ASSET_NAMES:
-                (ix / name).write_text("old static", encoding="utf-8")
-            (ix / "current-core.pak").write_text("keep", encoding="utf-8")
+    def test_clears_paks_readonly_before_commit(self):
+        with patch("snowbreak_launcher.installer.clear_readonly_for_launcher_path") as clear:
+            self.run_setup()
+        clear.assert_any_call(self.install.paks_root, paks_root=self.install.paks_root)
 
-            obsolete = obsolete_managed_items(ix, {"current-core.pak"})
+    def test_fetched_release_and_status(self):
+        with patch("snowbreak_launcher.installer.fetch_latest_release", return_value=self.release), \
+             patch("snowbreak_launcher.installer.download_asset", side_effect=self.download):
+            setup_or_update(self.install, self.state)
+        self.assertTrue(uncensor_file_status(self.install.ix_folder, self.state)[0])
+        (self.install.paks_root / "other").mkdir()
+        self.assertEqual(mod_folder_warnings(self.install.paks_root), ["other"])
 
-            self.assertEqual({path.name for path in obsolete}, LEGACY_STATIC_ASSET_NAMES)
-
-    def test_mod_folder_warnings_reports_direct_non_ix_folders_only(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            paks = Path(temp) / "Game" / "Content" / "Paks"
-            paks.mkdir(parents=True)
-            (paks / "~ix").mkdir()
-            (paks / "LegacyUncensor").mkdir()
-            (paks / "core.pak").write_text("pak", encoding="utf-8")
-            (paks / "LegacyUncensor" / "nested").mkdir()
-
-            warnings = mod_folder_warnings(paks)
-
-            self.assertEqual(warnings, ["LegacyUncensor"])
-
-    def test_uncensor_status_requires_tracked_files_to_exist(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            ix = Path(temp) / "Game" / "Content" / "Paks" / "~ix"
-            ix.mkdir(parents=True)
-            state = LauncherState(
-                installed_release="AntiAmend-current",
-                installed_files={"core-a.pak": self._sha("present"), "core-b.pak": "hash-b"},
-            )
-            (ix / "core-a.pak").write_text("present", encoding="utf-8")
-
-            ok, present = uncensor_file_status(ix, state)
-
-            self.assertFalse(ok)
-            self.assertEqual(present, ["core-a.pak"])
-
-    def test_setup_update_does_not_require_static_asset_config(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            install.ix_folder.mkdir(parents=True)
-
-            release = GitHubRelease(
-                tag_name="AntiAmend-new",
-                html_url="https://example.invalid",
-                assets=(GitHubAsset("core.pak", 4, "core-hash", "https://example.invalid/core.pak"),),
-            )
-            staging = root / "staging"
-            staging.mkdir()
-            state = LauncherState(
-                installed_release="AntiAmend-old",
-                static_asset_pack={"url": "https://example.invalid/static.zip", "sha256": "static-hash"},
-            )
-
-            def fake_download_asset(asset: GitHubAsset, destination: Path, *args, **kwargs) -> None:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text("core", encoding="utf-8")
-
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer.download_asset", side_effect=fake_download_asset),
-                patch("snowbreak_launcher.installer.file_sha256", return_value="core-hash"),
-                patch("snowbreak_launcher.installer._fresh_staging_dir", return_value=staging),
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                updated = setup_or_update(install, state)
-
-            self.assertEqual(updated.installed_release, "AntiAmend-new")
-            self.assertEqual(updated.static_asset_pack, {})
-
-    def test_setup_update_skips_unchanged_github_asset_and_removes_obsolete(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            install.ix_folder.mkdir(parents=True)
-            (install.ix_folder / "core-a.pak").write_text("core-a-current", encoding="utf-8")
-            (install.ix_folder / "old-core.pak").write_text("old-core", encoding="utf-8")
-
-            release = GitHubRelease(
-                tag_name="AntiAmend-new",
-                html_url="https://example.invalid",
-                assets=(
-                    GitHubAsset(
-                        "core-a.pak",
-                        14,
-                        self._sha("core-a-current"),
-                        "https://example.invalid/core-a.pak",
-                    ),
-                ),
-            )
-            state = LauncherState(installed_release="AntiAmend-old")
-
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer.download_asset") as download_asset,
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                updated = setup_or_update(install, state)
-
-            download_asset.assert_not_called()
-            self.assertTrue((install.ix_folder / "core-a.pak").is_file())
-            self.assertFalse((install.ix_folder / "old-core.pak").exists())
-            self.assertEqual(updated.installed_files, {"core-a.pak": self._sha("core-a-current")})
-
-    def test_setup_update_downloads_only_changed_or_new_github_assets(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            install.ix_folder.mkdir(parents=True)
-            (install.ix_folder / "core-a.pak").write_text("core-a-current", encoding="utf-8")
-            (install.ix_folder / "core-b.pak").write_text("core-b-old", encoding="utf-8")
-            (install.ix_folder / "removed-core.pak").write_text("removed", encoding="utf-8")
-
-            release = GitHubRelease(
-                tag_name="AntiAmend-new",
-                html_url="https://example.invalid",
-                assets=(
-                    GitHubAsset("core-a.pak", 14, self._sha("core-a-current"), "https://example.invalid/core-a.pak"),
-                    GitHubAsset("core-b.pak", 10, self._sha("core-b-new"), "https://example.invalid/core-b.pak"),
-                    GitHubAsset("core-c.pak", 10, self._sha("core-c-new"), "https://example.invalid/core-c.pak"),
-                ),
-            )
-            downloaded: list[str] = []
-
-            def fake_download_asset(asset: GitHubAsset, destination: Path, *args, **kwargs) -> None:
-                downloaded.append(asset.name)
-                content = {"core-b.pak": "core-b-new", "core-c.pak": "core-c-new"}[asset.name]
-                destination.write_text(content, encoding="utf-8")
-
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer.download_asset", side_effect=fake_download_asset),
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                updated = setup_or_update(install, LauncherState(installed_release="AntiAmend-old"))
-
-            self.assertEqual(downloaded, ["core-b.pak", "core-c.pak"])
-            self.assertEqual((install.ix_folder / "core-a.pak").read_text(encoding="utf-8"), "core-a-current")
-            self.assertEqual((install.ix_folder / "core-b.pak").read_text(encoding="utf-8"), "core-b-new")
-            self.assertEqual((install.ix_folder / "core-c.pak").read_text(encoding="utf-8"), "core-c-new")
-            self.assertFalse((install.ix_folder / "removed-core.pak").exists())
-            self.assertEqual(set(updated.installed_files), {"core-a.pak", "core-b.pak", "core-c.pak"})
-
-    def test_setup_update_clears_readonly_before_overwriting_existing_asset(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            install.ix_folder.mkdir(parents=True)
-            target = install.ix_folder / "core.pak"
-            target.write_text("old", encoding="utf-8")
-            release = GitHubRelease(
-                tag_name="AntiAmend-new",
-                html_url="https://example.invalid",
-                assets=(GitHubAsset("core.pak", 4, self._sha("core"), "https://example.invalid/core.pak"),),
-            )
-
-            def fake_download_asset(asset: GitHubAsset, destination: Path, *args, **kwargs) -> None:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text("core", encoding="utf-8")
-
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer.download_asset", side_effect=fake_download_asset),
-                patch("snowbreak_launcher.installer.clear_readonly_for_launcher_path") as clear_readonly,
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                setup_or_update(install, LauncherState(installed_release="AntiAmend-old"))
-
-            clear_readonly.assert_any_call(target, ix_folder=install.ix_folder)
-
-    def test_setup_update_removes_old_static_assets_from_ix(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            install.ix_folder.mkdir(parents=True)
-            for name in LEGACY_STATIC_ASSET_NAMES:
-                (install.ix_folder / name).write_text("old static", encoding="utf-8")
-            (install.ix_folder / "core.pak").write_text("core-current", encoding="utf-8")
-
-            release = GitHubRelease(
-                tag_name="AntiAmend-new",
-                html_url="https://example.invalid",
-                assets=(GitHubAsset("core.pak", 12, self._sha("core-current"), "https://example.invalid/core.pak"),),
-            )
-
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer.download_asset") as download_asset,
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                updated = setup_or_update(install, LauncherState(installed_release="AntiAmend-old"))
-
-            download_asset.assert_not_called()
-            for name in LEGACY_STATIC_ASSET_NAMES:
-                self.assertFalse((install.ix_folder / name).exists())
-            self.assertEqual(updated.installed_files, {"core.pak": self._sha("core-current")})
-
-    def test_setup_update_removes_github_staging_after_success(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            install = self._install(root)
-            install.paks_root.mkdir(parents=True)
-            install.localization_path.parent.mkdir(parents=True)
-            install.localization_path.write_text("localization = 1\n", encoding="utf-8")
-            install.ix_folder.mkdir(parents=True)
-            staging = root / "staging"
-            release = GitHubRelease(
-                tag_name="AntiAmend-new",
-                html_url="https://example.invalid",
-                assets=(GitHubAsset("core.pak", 4, self._sha("core"), "https://example.invalid/core.pak"),),
-            )
-
-            def fake_download_asset(asset: GitHubAsset, destination: Path, *args, **kwargs) -> None:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text("core", encoding="utf-8")
-
-            with (
-                patch("snowbreak_launcher.installer.fetch_latest_release", return_value=release),
-                patch("snowbreak_launcher.installer._fresh_staging_dir", return_value=staging),
-                patch("snowbreak_launcher.installer.download_asset", side_effect=fake_download_asset),
-                patch("snowbreak_launcher.installer.save_state"),
-            ):
-                setup_or_update(install, LauncherState())
-
-            self.assertFalse(staging.exists())
 
 if __name__ == "__main__":
     unittest.main()

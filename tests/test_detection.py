@@ -22,6 +22,23 @@ from snowbreak_launcher.detection import (
 
 
 class DetectionTests(unittest.TestCase):
+    def test_one_unreadable_drive_does_not_hide_another_install(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base, game, _ = self._make_seasun_nested_install(temp)
+            blocked = base / "blocked"
+            original = Path.is_dir
+
+            def is_dir(path):
+                if path == blocked:
+                    raise PermissionError("drive unavailable")
+                return original(path)
+
+            with (
+                patch("snowbreak_launcher.detection._standalone_root_candidates", return_value=[blocked, game]),
+                patch.object(Path, "is_dir", is_dir),
+            ):
+                self.assertEqual([i.game_root for i in _detect_standalone_installs()], [game.resolve()])
+
     def _make_seasun_nested_install(self, temp: str) -> tuple[Path, Path, Path]:
         base = Path(temp) / "SeasunSnowBreakOs"
         game = base / "Game" / "snowbreak"

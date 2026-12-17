@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from .config import atomic_write
 from .permissions import clear_readonly_for_launcher_path
 
 
@@ -20,7 +21,7 @@ def ensure_localization_enabled(path: Path) -> str:
     updated = _updated_localization_text(original)
     if updated != original:
         clear_readonly_for_launcher_path(path, localization_path=path)
-        path.write_text(updated, encoding="utf-8")
+        atomic_write(path, updated.encode("utf-8"))
         return f"Updated {path.name}."
     return f"{path.name} is already enabled."
 

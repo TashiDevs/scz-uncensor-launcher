@@ -1,3 +1,3 @@
 """Snowbreak Uncensor Launcher."""
 
-__version__ = "1.05"
+from .constants import APP_VERSION as __version__

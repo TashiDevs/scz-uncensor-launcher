@@ -96,13 +96,15 @@ def _detect_steam_installs() -> list[InstallInfo]:
     for steam_root in steam_roots:
         for library in _steam_libraries(steam_root):
             manifest = library / "steamapps" / f"appmanifest_{STEAM_APP_ID}.acf"
-            if not manifest.exists():
+            try:
+                data = manifest.read_text(encoding="utf-8", errors="ignore")
+                install_dir = _parse_vdf_value(data, "installdir")
+                game_root = library / "steamapps" / "common" / (install_dir or "SNOWBREAK")
+                info = build_install_info(game_root, install_type="Steam", steam_common=library / "steamapps" / "common")
+                if info and info.paks_root.is_dir():
+                    installs.append(info)
+            except OSError:
                 continue
-            install_dir = _parse_vdf_value(manifest.read_text(encoding="utf-8", errors="ignore"), "installdir")
-            game_root = library / "steamapps" / "common" / (install_dir or "SNOWBREAK")
-            info = build_install_info(game_root, install_type="Steam", steam_common=library / "steamapps" / "common")
-            if info and info.paks_root.exists():
-                installs.append(info)
     return installs
 
 
@@ -111,15 +113,17 @@ def _detect_standalone_installs() -> list[InstallInfo]:
     seen: set[Path] = set()
     for root in _standalone_root_candidates():
         try:
+            if not root.is_dir():
+                continue
             resolved = root.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            info = build_install_info(resolved, install_type="Standalone")
+            if info and info.paks_root.is_dir():
+                installs.append(info)
         except OSError:
             continue
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        info = build_install_info(resolved, install_type="Standalone")
-        if info and info.paks_root.exists():
-            installs.append(info)
     return installs
 
 
@@ -321,11 +325,13 @@ def _steam_roots_from_registry() -> list[Path]:
 def _steam_libraries(steam_root: Path) -> list[Path]:
     libraries = [steam_root]
     library_file = steam_root / "steamapps" / "libraryfolders.vdf"
-    if library_file.exists():
+    try:
         text = library_file.read_text(encoding="utf-8", errors="ignore")
-        for match in re.finditer(r'"path"\s+"([^"]+)"', text):
-            libraries.append(Path(match.group(1).replace("\\\\", "\\")))
-    return _unique_paths([path for path in libraries if path.exists()])
+    except OSError:
+        return libraries
+    for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+        libraries.append(Path(match.group(1).replace("\\\\", "\\")))
+    return _unique_paths(libraries)
 
 
 def _standalone_root_candidates() -> list[Path]:
@@ -340,7 +346,7 @@ def _standalone_root_candidates() -> list[Path]:
         for child in ("Snowbreak", "SNOWBREAK", "Seasun\\Snowbreak", SEASUN_BASE_FOLDER_NAME):
             candidates.append(Path(base) / child)
 
-    for drive in ("C:", "D:", "E:"):
+    for drive in ("C:/", "D:/", "E:/"):
         candidates.extend(
             [
                 Path(drive) / "Snowbreak",
@@ -353,7 +359,7 @@ def _standalone_root_candidates() -> list[Path]:
     expanded: list[Path] = []
     for candidate in candidates:
         expanded.extend(_standalone_game_root_candidates(candidate))
-    return [path for path in _unique_paths(expanded) if path.exists()]
+    return _unique_paths(expanded)
 
 
 def _standalone_game_root_candidates(path: Path) -> list[Path]:

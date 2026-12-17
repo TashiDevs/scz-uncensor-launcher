@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -76,11 +77,13 @@ def load_state() -> LauncherState:
         return LauncherState()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return LauncherState()
     state = LauncherState()
+    if not isinstance(data, dict):
+        return state
     for key, value in data.items():
-        if hasattr(state, key):
+        if key in vars(state):
             setattr(state, key, value)
     if not isinstance(state.installed_files, dict):
         state.installed_files = {}
@@ -89,14 +92,24 @@ def load_state() -> LauncherState:
     return state
 
 
+def atomic_write(target: Path, data: bytes) -> None:
+    handle = tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name, suffix=".tmp", delete=False)
+    temp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(data)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def save_state(state: LauncherState) -> None:
-    state_path().write_text(
-        json.dumps(asdict(state), indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    atomic_write(state_path(), json.dumps(asdict(state), indent=2, sort_keys=True).encode("utf-8"))
 
 
 def install_to_state(install: InstallInfo, state: LauncherState) -> LauncherState:
+    if state.ix_folder and Path(state.ix_folder) != install.ix_folder:
+        clear_install_state(state)
     state.install_type = install.install_type
     state.game_root = str(install.game_root)
     state.paks_root = str(install.paks_root)
@@ -129,7 +142,10 @@ def state_to_install(state: LauncherState) -> InstallInfo | None:
     ix_folder = Path(str(state.ix_folder))
     localization_path = Path(str(state.localization_path))
 
-    if not game_root.exists() or not paks_root.exists():
+    try:
+        if not game_root.is_dir() or not paks_root.is_dir():
+            return None
+    except OSError:
         return None
 
     return InstallInfo(

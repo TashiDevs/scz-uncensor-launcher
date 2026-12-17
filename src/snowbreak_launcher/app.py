@@ -21,12 +21,12 @@ from .config import cleanup_app_data, append_log, clear_install_state, install_t
 from .constants import APP_NAME, APP_VERSION, GITHUB_RELEASE_PAGE
 from .detection import detect_all_installs, resolve_manual_install, validate_ix_folder
 from .download_utils import is_retryable_download_exception
-from .github_client import fetch_latest_release
+from .github_client import REQUIRED_PAKS, fetch_latest_release
 from .installer import (
     mod_folder_warnings,
     obsolete_managed_items,
     setup_or_update,
-    uncensor_file_status,
+    reconcile_install,
     uninstall_all_managed_files,
 )
 from .launcher import launch_game
@@ -238,7 +238,7 @@ class AutoUpdatePill(QWidget):
 
 class WorkerSignals(QObject):
     progress = Signal(object)
-    checks_done = Signal(object, object, object, object)
+    checks_done = Signal(object, object, object, object, bool)
     setup_done = Signal(str)
     self_update_started = Signal(str)
     cancelled = Signal(str)
@@ -369,6 +369,9 @@ class SnowbreakLauncherApp(QWidget):
             self._set_top_state(title, reason, 0.0)
             if self.install and self.mod_warning_folders:
                 self.status_label.setText("Make sure there are no conflicting mods.")
+            elif self.install and self.latest_release:
+                total = sum(asset.size for asset in self.latest_release.assets)
+                self.status_label.setText(f"AntiAmend {self.latest_release.tag_name} · {total / 1e9:.2f} GB")
             else:
                 self.status_label.setText(_short_status_text(reason))
             self.main_button.setText("Choose Folder" if self.install is None else "Install")
@@ -405,8 +408,8 @@ class SnowbreakLauncherApp(QWidget):
             self.main_button.setText("Working...")
             self.main_button.setEnabled(False)
         elif self.ui_state == "ready_to_launch":
-            self._set_top_state("Launch ready", "Done.", 1.0)
-            self.status_label.setText("Installed and up to date.")
+            self._set_top_state("Launch ready", f"AntiAmend {self.state_data.installed_release or ''}".strip(), 1.0)
+            self.status_label.setText("Installed and up to date." if self.latest_release else "Files verified. Update check unavailable.")
             self.main_button.setText("Launch")
             self.main_button.setEnabled(True)
         elif self.ui_state == "error":
@@ -462,8 +465,7 @@ class SnowbreakLauncherApp(QWidget):
             self.mod_warning_folders = []
             mods = ("pending", "Mods pending")
 
-        core_ok, _ = uncensor_file_status(install.ix_folder, self.state_data) if install else (False, [])
-        self.core_files_installed = core_ok
+        core_ok = self.core_files_installed
         if self.cleanup_needed and self.local_install_complete:
             core = ("warn", "Cleanup needed")
         elif self.ui_state == "ready_to_update" and self.local_install_complete:
@@ -616,6 +618,13 @@ class SnowbreakLauncherApp(QWidget):
             return
         self.close()
 
+    def closeEvent(self, event) -> None:
+        if self.busy and self.ui_state in {"installing", "updating"}:
+            self._cancel_action()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _grant_admin(self) -> None:
         if not is_packaged_app():
             self._show_error("Grant Admin only works in the packaged EXE.")
@@ -649,13 +658,24 @@ class SnowbreakLauncherApp(QWidget):
                     if len(install_choices) == 1:
                         install = install_choices[0]
                 release = None
+                core_ok = False
                 if install:
                     install_to_state(install, self.state_data)
-                    release = fetch_latest_release()
-                    self.state_data.last_checked_release = release.tag_name
-                    self.state_data.last_check_time = datetime.now().isoformat(timespec="seconds")
+                    try:
+                        release = fetch_latest_release()
+                    except Exception as exc:
+                        if (self.state_data.installed_files.keys() != REQUIRED_PAKS
+                                or not is_localization_enabled(install.localization_path)
+                                or not reconcile_install(install, self.state_data, None)):
+                            raise
+                        append_log(f"Using verified local files. Update check failed: {exc}")
+                        core_ok = True
+                    else:
+                        core_ok = reconcile_install(install, self.state_data, release)
+                        self.state_data.last_checked_release = release.tag_name
+                        self.state_data.last_check_time = datetime.now().isoformat(timespec="seconds")
                     save_state(self.state_data)
-                self._signals.checks_done.emit(install, release, launcher_update, install_choices)
+                self._signals.checks_done.emit(install, release, launcher_update, install_choices, core_ok)
             except Exception as exc:  # noqa: BLE001 - user-facing GUI boundary
                 append_log(f"Update check failed: {exc}")
                 kind = _error_kind(exc)
@@ -669,6 +689,7 @@ class SnowbreakLauncherApp(QWidget):
         release: GitHubRelease | None,
         launcher_update: LauncherUpdateInfo | None = None,
         install_choices: list[InstallInfo] | None = None,
+        core_ok: bool | None = None,
     ) -> None:
         self.install = install
         self.latest_release = release
@@ -681,32 +702,36 @@ class SnowbreakLauncherApp(QWidget):
             self.busy = False
             self._render()
             return
-        core_ok = False
         cleanup_needed = False
         if install:
-            core_ok, _ = uncensor_file_status(install.ix_folder, self.state_data)
+            if core_ok is None:
+                core_ok = reconcile_install(install, self.state_data, release)
             if release:
                 release_names = {asset.name for asset in release.assets}
                 cleanup_needed = bool(obsolete_managed_items(install.ix_folder, release_names))
             self.mod_warning_folders = mod_folder_warnings(install.paks_root)
         else:
+            core_ok = False
             self.mod_warning_folders = []
         self.core_files_installed = core_ok
         self.cleanup_needed = cleanup_needed
         self.decision = decide_next_state(self.state_data, install, release, core_ok, cleanup_needed=cleanup_needed)
+        if (install and release and self.decision.ui_state == "ready_to_launch"
+                and not is_localization_enabled(install.localization_path)):
+            self.decision = UpdateDecision("ready_to_update", "Update", "Enable localization.", local_install_complete=True)
         self.local_install_complete = self.decision.local_install_complete
         self.ui_state = self.decision.ui_state
         self.busy = False
         self._render()
-        if self.decision.should_auto_update:
-            QTimer.singleShot(250, self._start_setup_or_update)
+        if self.decision.should_auto_update and not self._launcher_update_has_priority():
+            self._start_setup_or_update()
 
     def _start_setup_or_update(self) -> None:
         if self.busy:
             return
-        if not self.install and not self._choose_folder():
-            return
         if self.install is None:
+            if self._choose_folder():
+                self._start_checks()
             return
         if install_requires_admin(self.install):
             self._show_admin_needed("Snowbreak is in a protected folder.")
@@ -723,6 +748,7 @@ class SnowbreakLauncherApp(QWidget):
                 setup_or_update(
                     self.install,  # type: ignore[arg-type]
                     self.state_data,
+                    release=self.latest_release,
                     progress=lambda event: self._signals.progress.emit(event),
                     cancel_check=lambda: self.cancel_requested,
                 )

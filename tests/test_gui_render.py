@@ -20,6 +20,58 @@ def _sha(text: str) -> str:
 
 
 class GuiRenderTests(unittest.TestCase):
+    def test_manual_install_replaces_legacy_state_and_launches_offline(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from snowbreak_launcher.app import SnowbreakLauncherApp, create_application
+        from snowbreak_launcher.github_client import REQUIRED_PAKS, ReleaseError
+
+        with tempfile.TemporaryDirectory() as temp:
+            install = self._make_install(temp)
+            assets = tuple(GitHubAsset(n, len(n), _sha(n), "") for n in sorted(REQUIRED_PAKS))
+            for asset in assets:
+                (install.ix_folder / asset.name).write_bytes(asset.name.encode())
+            state = LauncherState(accepted_notice=True, installed_release="old",
+                                  installed_files={"old.pak": "a" * 64})
+            qt_app = create_application([])
+            with (
+                patch("snowbreak_launcher.app.load_state", return_value=state),
+                patch("snowbreak_launcher.app.cleanup_app_data"),
+                patch("snowbreak_launcher.app.append_log"),
+                patch("snowbreak_launcher.app.save_state"),
+                patch("snowbreak_launcher.app.fetch_launcher_update", return_value=None),
+                patch("snowbreak_launcher.app.fetch_latest_release") as fetch,
+                patch("snowbreak_launcher.app.QTimer.singleShot"),
+                patch("snowbreak_launcher.app.setup_or_update") as setup,
+            ):
+                app = SnowbreakLauncherApp()
+                app.install = install
+                app._run_worker = lambda work: work()
+                try:
+                    fetch.return_value = GitHubRelease("v1.0.0", "", assets)
+                    app._start_checks()
+                    qt_app.processEvents()
+                    self.assertEqual(app.main_button.text(), "Launch")
+                    self.assertEqual(state.installed_files, {a.name: a.sha256 for a in assets})
+                    setup.assert_not_called()
+                    with patch("snowbreak_launcher.installer.file_sha256") as hashed:
+                        app._render()
+                        hashed.assert_not_called()
+                    install.localization_path.write_text("localization = 0")
+                    app._start_checks()
+                    self.assertEqual(app.main_button.text(), "Update")
+                    install.localization_path.write_text("localization = 1")
+                    fetch.side_effect = ReleaseError("No current release")
+                    app._start_checks()
+                    self.assertEqual(app.main_button.text(), "Launch")
+                    self.assertIn("unavailable", app.status_label._text)
+                    (install.ix_folder / assets[0].name).write_text("damaged")
+                    app._start_checks()
+                    self.assertEqual(app.ui_state, "error")
+                    setup.assert_not_called()
+                finally:
+                    app.close()
+                    app.deleteLater()
+
     def _make_install(self, temp: str) -> InstallInfo:
         root = Path(temp) / "Snowbreak"
         ix = root / "Game" / "Content" / "Paks" / "~ix"

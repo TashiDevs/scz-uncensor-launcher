@@ -6,13 +6,23 @@ from pathlib import Path
 
 import requests
 
-from .constants import GITHUB_RELEASE_API
+from .constants import GITHUB_RELEASE_API, MOD_REPOSITORY
 from .download_utils import download_with_resume
 from .models import GitHubAsset, GitHubRelease
 
 
 class ReleaseError(RuntimeError):
     pass
+
+
+REQUIRED_PAKS = frozenset(
+    f"Patch_Xpand_AntiAmend_{module}_100_P.pak"
+    for module in (
+        "2D-WindowsNoEditor", "Model-WindowsNoEditor", "Media-WindowsNoEditor",
+        "Basic-Universal", "House-Universal", "Login-Universal", "Plot-Universal",
+        "Riki-Universal", "Scene-Universal",
+    )
+)
 
 
 def fetch_latest_release(session: requests.Session | None = None) -> GitHubRelease:
@@ -22,8 +32,19 @@ def fetch_latest_release(session: requests.Session | None = None) -> GitHubRelea
         headers={"Accept": "application/vnd.github+json", "User-Agent": "SnowbreakUncensorLauncher"},
         timeout=30,
     )
+    if response.status_code == 404:
+        raise ReleaseError("No AntiAmend download is available yet.")
     response.raise_for_status()
-    return parse_release(response.json())
+    release = parse_release(response.json())
+    # Never clean a managed folder against a partially uploaded release.
+    if (len(release.assets) != len(REQUIRED_PAKS)
+            or {asset.name for asset in release.assets} != REQUIRED_PAKS):
+        raise ReleaseError("Expected the complete nine-pack AntiAmend release.")
+    for asset in release.assets:
+        expected = f"https://github.com/{MOD_REPOSITORY}/releases/download/{release.tag_name}/{asset.name}"
+        if asset.download_url != expected or asset.size <= 0:
+            raise ReleaseError(f"Invalid AntiAmend download: {asset.name}")
+    return release
 
 
 def parse_release(data: dict) -> GitHubRelease:

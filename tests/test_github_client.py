@@ -4,13 +4,39 @@ import unittest
 import hashlib
 import tempfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import tests.context  # noqa: F401
-from snowbreak_launcher.github_client import ReleaseError, download_asset, parse_release
+from snowbreak_launcher.github_client import REQUIRED_PAKS, ReleaseError, download_asset, fetch_latest_release, parse_release
 from snowbreak_launcher.models import GitHubAsset
 
 
 class GitHubClientTests(unittest.TestCase):
+    def test_only_complete_fork_releases_are_installable(self):
+        client = Mock()
+        response = client.get.return_value
+        response.status_code = 200
+        base = "https://github.com/TashiDevs/Snowbreak-AntiAmend/releases/download/v1.0.0/"
+        assets = [
+            {"name": name, "size": 1, "digest": "sha256:" + "a" * 64, "browser_download_url": base + name}
+            for name in sorted(REQUIRED_PAKS)
+        ]
+        response.json.return_value = {"tag_name": "v1.0.0", "assets": assets}
+        self.assertEqual(len(fetch_latest_release(client).assets), 9)
+        self.assertEqual(client.get.call_args.args[0],
+                         "https://api.github.com/repos/TashiDevs/Snowbreak-AntiAmend/releases/latest")
+        for invalid in (
+            assets[:-1], assets + assets[:1], assets[:-1] + assets[:1],
+            assets[:-1] + [dict(assets[-1], size=0)],
+            assets[:-1] + [dict(assets[-1], browser_download_url="https://example.invalid/other")],
+        ):
+            response.json.return_value["assets"] = invalid
+            with self.assertRaises(ReleaseError):
+                fetch_latest_release(client)
+        response.status_code = 404
+        with self.assertRaisesRegex(ReleaseError, "No AntiAmend download"):
+            fetch_latest_release(client)
+
     def test_parse_release_uses_digest_hash(self) -> None:
         sha = "a" * 64
         release = parse_release(

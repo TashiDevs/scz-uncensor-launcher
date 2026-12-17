@@ -11,6 +11,16 @@ from snowbreak_launcher.models import LauncherState
 
 
 class ConfigStateTests(unittest.TestCase):
+    def test_write_failure_preserves_previous_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "state.json"
+            with patch("snowbreak_launcher.config.state_path", return_value=target):
+                save_state(LauncherState(installed_release="previous"))
+                with patch.object(Path, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+                    save_state(LauncherState(installed_release="new"))
+                self.assertEqual(load_state().installed_release, "previous")
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
     def test_auto_update_state_round_trips(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             state_file = Path(temp) / "state.json"

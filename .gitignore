@@ -2,6 +2,9 @@
 .env
 .venv/
 .snowbreak_launcher/
+/game/
+/Snowbreak-AntiAmend/
+/outputs/snowbreak-art-*/
 
 # Python caches and packaging metadata
 __pycache__/

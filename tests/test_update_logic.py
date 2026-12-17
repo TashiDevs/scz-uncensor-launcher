@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 import tests.context  # noqa: F401
-from snowbreak_launcher.models import GitHubRelease, InstallInfo, LauncherState
+from snowbreak_launcher.models import GitHubAsset, GitHubRelease, InstallInfo, LauncherState
 from snowbreak_launcher.update_logic import decide_next_state
 
 
@@ -41,6 +41,13 @@ class UpdateLogicTests(unittest.TestCase):
         self.assertEqual(decision.ui_state, "ready_to_update")
         self.assertEqual(decision.action_label, "Update")
         self.assertTrue(decision.local_install_complete)
+
+    def test_tag_match_does_not_hide_added_or_changed_packs(self) -> None:
+        state = LauncherState(installed_release="v1", installed_files={"one.pak": "a" * 64})
+        for files in ({"one.pak": "b" * 64}, {"one.pak": "a" * 64, "more.pak": "b" * 64}):
+            release = GitHubRelease("v1", "", tuple(GitHubAsset(n, 1, h, "") for n, h in files.items()))
+            decision = decide_next_state(state, self._install(), release, True)
+            self.assertEqual(decision.ui_state, "ready_to_update")
 
     def test_installed_current_with_obsolete_ix_files_ready_to_update(self) -> None:
         state = LauncherState(installed_release="AntiAmend-current")

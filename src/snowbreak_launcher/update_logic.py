@@ -30,7 +30,10 @@ def decide_next_state(
     if not core_files_installed:
         return UpdateDecision("ready_to_install", "Install", "Uncensor files are missing.")
 
-    if latest_release and state.installed_release != latest_release.tag_name:
+    if latest_release and (
+        state.installed_release != latest_release.tag_name
+        or state.installed_files != {asset.name: asset.sha256 for asset in latest_release.assets}
+    ):
         return UpdateDecision(
             "ready_to_update",
             "Update",
